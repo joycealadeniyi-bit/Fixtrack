@@ -1,0 +1,1164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>FixTrack — Issue & Maintenance Platform</title>
+  <!-- Load Tailwind CSS with class-based dark mode -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: 'class' };
+  </script>
+  <!-- Load Inter font for clean SaaS typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+    /* Prevent iOS Safari zoom on input focus */
+    input, select, textarea {
+      font-size: 16px !important;
+    }
+    /* Hide scrollbar for horizontal pill bar on mobile */
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    /* Smooth view transitions */
+    @keyframes fadeInUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-fade-in { animation: fadeInUp 0.2s ease-out both; }
+    /* SLA Breach row highlight */
+    .sla-breach-row {
+      background-color: rgba(220, 38, 38, 0.08);
+      border-left: 4px solid #dc2626 !important;
+    }
+    .dark .sla-breach-row {
+      background-color: rgba(220, 38, 38, 0.16);
+    }
+  </style>
+</head>
+<body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen flex flex-col transition-colors">
+
+  <!-- Sticky Top Navigation Bar -->
+  <header id="nav" class="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 py-3 shadow-sm"></header>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md pointer-events-none"></div>
+
+  <!-- Quick-Open Ticket Modal Root -->
+  <div id="modal-root"></div>
+
+  <!-- Main Shell (Desktop Sidebar + Content Area) -->
+  <div class="flex-1 w-full max-w-6xl mx-auto flex flex-col md:flex-row">
+    <aside id="sidebar" class="hidden md:flex md:w-60 md:shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2"></aside>
+    <main id="app" class="flex-1 w-full max-w-4xl mx-auto px-4 py-5 pb-24"></main>
+  </div>
+
+  <script>
+    // =========================================================================
+    // STORAGE LAYER (Clean empty initial store — no demo users or seed tickets)
+    // =========================================================================
+    const KEYS = {
+      USERS: 'fixtrack_users_v3',
+      SESSION: 'fixtrack_session_v3',
+      REPORTS: 'fixtrack_reports_v3',
+      THEME: 'fixtrack_theme_v3'
+    };
+    const STAFF_CODE = 'STAFF123';
+    const CATEGORIES = ['Facilities', 'Electrical', 'Plumbing', 'IT', 'Security', 'Safety'];
+    const HOUR = 3600 * 1000;
+    const DAY = 24 * HOUR;
+
+    // Apply saved dark/light theme immediately
+    function applyTheme(theme) {
+      const isDark = theme === 'dark';
+      document.documentElement.classList.toggle('dark', isDark);
+      try { localStorage.setItem(KEYS.THEME, isDark ? 'dark' : 'light'); } catch {}
+    }
+    applyTheme((() => {
+      try { return localStorage.getItem(KEYS.THEME) || 'light'; } catch { return 'light'; }
+    })());
+
+    function loadJSON(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch {
+        return fallback;
+      }
+    }
+
+    function saveJSON(key, value) {
+      try {
+        localStorage.setItem(key, JSON.stringify(value));
+      } catch {
+        notify('Storage limit reached or blocked.', 'error');
+      }
+    }
+
+    // Initialize clean empty arrays if not yet created
+    function ensureStore() {
+      if (!Array.isArray(loadJSON(KEYS.USERS, null))) saveJSON(KEYS.USERS, []);
+      if (!Array.isArray(loadJSON(KEYS.REPORTS, null))) saveJSON(KEYS.REPORTS, []);
+    }
+    ensureStore();
+
+    const getUsers = () => loadJSON(KEYS.USERS, []);
+    const saveUsers = u => saveJSON(KEYS.USERS, u);
+    const getReports = () => loadJSON(KEYS.REPORTS, []);
+    const saveReports = r => saveJSON(KEYS.REPORTS, r);
+
+    const getSessionUser = () => {
+      const session = loadJSON(KEYS.SESSION, null);
+      if (!session || !session.id) return null;
+      return getUsers().find(u => u.id === session.id) || null;
+    };
+    const setSessionUser = user => {
+      if (user) saveJSON(KEYS.SESSION, { id: user.id });
+      else localStorage.removeItem(KEYS.SESSION);
+    };
+
+    // =========================================================================
+    // UI HELPERS & TOAST SYSTEM
+    // =========================================================================
+    const $ = s => document.querySelector(s);
+    let me = getSessionUser();
+    let toastTimer = null;
+    let activeTab = 'list';
+
+    const el = (tag, props = {}, ...kids) => {
+      const n = document.createElement(tag);
+      for (const [k, v] of Object.entries(props)) {
+        if (k === 'className') n.className = v;
+        else if (k === 'textContent') n.textContent = v;
+        else if (k.startsWith('on') && typeof v === 'function') n.addEventListener(k.slice(2), v);
+        else if (v !== undefined && v !== null) n[k] = v;
+      }
+      n.append(...kids.filter(Boolean));
+      return n;
+    };
+
+    function notify(message, type = 'success') {
+      const container = $('#toast-container');
+      const isErr = type === 'error';
+      const toast = el('div', {
+        className: `animate-fade-in pointer-events-auto flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-sm font-medium ${
+          isErr
+            ? 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950 dark:border-rose-800 dark:text-rose-200'
+            : 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950 dark:border-emerald-800 dark:text-emerald-200'
+        }`
+      },
+        el('span', { textContent: isErr ? '⚠️' : '✅' }),
+        el('span', { className: 'flex-1', textContent: message })
+      );
+      container.replaceChildren(toast);
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        if (container.contains(toast)) container.replaceChildren();
+      }, 3200);
+    }
+
+    function isOverdue(r) {
+      return r.status !== 'closed' && r.status !== 'resolved' && r.due < Date.now();
+    }
+
+    // SLA breach: High priority or Safety Risk, open or in_progress, older than 24h or overdue
+    function isSlaBreach(r) {
+      const age = Date.now() - (r.createdAt || r.due - DAY);
+      return (r.priority === 'High' || r.safety) && (r.status === 'open' || r.status === 'in_progress') && (age > DAY || isOverdue(r));
+    }
+
+    function reporterLabel(r) {
+      if (!r.isAnonymous) return r.ownerName || 'Resident';
+      return me && me.id === r.ownerId ? 'Anonymous (You)' : 'Anonymous';
+    }
+
+    function statusBadge(status) {
+      const map = {
+        open: ['Open', 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'],
+        in_progress: ['In Progress', 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'],
+        resolved: ['Resolved', 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'],
+        closed: ['Closed', 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700']
+      };
+      const [label, cls] = map[status] || [status, 'bg-slate-100 text-slate-600 border-slate-200'];
+      return el('span', {
+        className: `inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border ${cls}`,
+        textContent: label
+      });
+    }
+
+    function priorityBadge(r) {
+      if (r.safety) {
+        return el('span', {
+          className: 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 border border-rose-200 dark:bg-rose-950/70 dark:text-rose-200 dark:border-rose-800',
+          textContent: '⚠ Safety'
+        });
+      }
+      const cls = r.priority === 'High'
+        ? 'bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/60 dark:text-orange-300 dark:border-orange-800'
+        : r.priority === 'Medium'
+        ? 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800'
+        : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+      return el('span', {
+        className: `inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border ${cls}`,
+        textContent: r.priority
+      });
+    }
+
+    function overduePill() {
+      return el('span', {
+        className: 'inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-600 text-white uppercase tracking-wide',
+        textContent: 'Overdue'
+      });
+    }
+
+    function formatTime(ts) {
+      const d = new Date(ts);
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' · ' + d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    }
+
+    function mutateReport(id, mutator, toastMsg) {
+      const all = getReports();
+      const target = all.find(x => x.id === id);
+      if (!target) return false;
+      mutator(target);
+      saveReports(all);
+      if (toastMsg) notify(toastMsg);
+      return true;
+    }
+
+    // =========================================================================
+    // NAVIGATION BAR & DESKTOP SIDEBAR
+    // =========================================================================
+    function renderNav(tab = activeTab) {
+      activeTab = tab;
+      const nav = $('#nav');
+      const sidebar = $('#sidebar');
+      const isDark = document.documentElement.classList.contains('dark');
+
+      const themeBtn = el('button', {
+        type: 'button',
+        className: 'px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition',
+        textContent: isDark ? '☀️ Light' : '🌙 Dark',
+        onclick: () => {
+          applyTheme(isDark ? 'light' : 'dark');
+          renderNav(tab);
+          if (me) {
+            if (tab === 'create') renderCreate();
+            else if (tab === 'faq') renderFaq();
+            else renderDashboard();
+          } else {
+            renderAuth(false);
+          }
+        }
+      });
+
+      const brand = el('div', {
+        className: 'flex items-center gap-2 cursor-pointer select-none',
+        onclick: () => me ? renderDashboard() : renderAuth(false)
+      },
+        el('div', {
+          className: 'w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shadow-sm',
+          textContent: 'FT'
+        }),
+        el('div', { className: 'leading-tight' },
+          el('span', { className: 'font-extrabold text-lg tracking-tight text-slate-900 dark:text-white block', textContent: 'FixTrack' }),
+          el('span', { className: 'text-[10px] font-semibold uppercase tracking-wider text-slate-400 hidden sm:block', textContent: 'Admin & SLA Portal' })
+        )
+      );
+
+      if (!me) {
+        sidebar.classList.add('md:hidden');
+        nav.replaceChildren(
+          el('div', { className: 'max-w-6xl mx-auto flex items-center justify-between' },
+            brand,
+            el('div', { className: 'flex items-center gap-3' },
+              el('span', { className: 'text-xs font-medium text-slate-500 dark:text-slate-400 hidden sm:inline', textContent: 'Community & Facility Maintenance' }),
+              themeBtn
+            )
+          )
+        );
+        return;
+      }
+
+      sidebar.classList.remove('md:hidden');
+      const slaCount = getReports().filter(isSlaBreach).length;
+
+      const rolePill = el('span', {
+        className: `hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
+          me.role === 'staff'
+            ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/60 dark:text-indigo-200'
+            : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+        }`,
+        textContent: `${me.name} · ${me.role === 'staff' ? 'Staff' : 'Resident'}`
+      });
+
+      const tabBtn = (label, key, fn) => el('button', {
+        type: 'button',
+        textContent: label,
+        className: `px-3 py-1.5 rounded-lg text-sm font-semibold transition ${
+          tab === key
+            ? 'bg-indigo-600 text-white shadow-sm'
+            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+        }`,
+        onclick: fn
+      });
+
+      nav.replaceChildren(
+        el('div', { className: 'max-w-6xl mx-auto flex items-center justify-between gap-2 flex-wrap' },
+          el('div', { className: 'flex items-center gap-2.5' }, brand, rolePill),
+          el('div', { className: 'flex items-center gap-1.5' },
+            tabBtn('Dashboard', 'list', renderDashboard),
+            tabBtn('+ New Report', 'create', renderCreate),
+            tabBtn('FAQ', 'faq', renderFaq),
+            themeBtn,
+            el('button', {
+              type: 'button',
+              textContent: 'Log Out',
+              className: 'px-2.5 py-1.5 rounded-lg text-sm font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition',
+              onclick: () => {
+                me = null;
+                setSessionUser(null);
+                $('#modal-root').replaceChildren();
+                notify('You have been logged out.');
+                renderAuth(false);
+              }
+            })
+          )
+        )
+      );
+
+      const sideItem = (label, icon, key, fn, badge = null) => el('button', {
+        type: 'button',
+        className: `w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold border-l-4 transition ${
+          tab === key
+            ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-600'
+            : 'text-slate-600 dark:text-slate-300 border-transparent hover:bg-slate-100 dark:hover:bg-slate-800'
+        }`,
+        onclick: fn
+      },
+        el('span', { className: 'flex items-center gap-2.5' }, el('span', { textContent: icon }), el('span', { textContent: label })),
+        badge ? el('span', { className: 'px-2 py-0.5 text-[11px] font-bold rounded-full bg-red-600 text-white', textContent: badge }) : null
+      );
+
+      sidebar.replaceChildren(
+        el('div', { className: 'px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-400', textContent: 'Navigation' }),
+        sideItem('Dashboard', '📊', 'list', renderDashboard, slaCount > 0 ? String(slaCount) : null),
+        sideItem('New Report', '➕', 'create', renderCreate),
+        sideItem('View FAQ', '📘', 'faq', renderFaq),
+        el('div', { className: 'mt-auto pt-4 border-t border-slate-200 dark:border-slate-800 px-2 text-xs text-slate-500 dark:text-slate-400 space-y-1' },
+          el('div', { className: 'font-semibold text-slate-700 dark:text-slate-200', textContent: me.name }),
+          el('div', { textContent: me.email })
+        )
+      );
+    }
+
+    function show(tab, ...nodes) {
+      renderNav(tab);
+      $('#app').replaceChildren(el('div', { className: 'animate-fade-in space-y-5' }, ...nodes));
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    // =========================================================================
+    // AUTH VIEW (Sign In / Register — NO demo logins)
+    // =========================================================================
+    function renderAuth(isRegister = false) {
+      const inputCls = 'w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 transition';
+      const nameInput = el('input', { type: 'text', required: true, minLength: 2, placeholder: 'Full name', className: inputCls });
+      const emailInput = el('input', { type: 'email', required: true, placeholder: 'you@example.com', className: inputCls });
+      const passInput = el('input', { type: 'password', required: true, minLength: 6, placeholder: 'Password (min 6 chars)', className: inputCls });
+      const roleSelect = el('select', { className: inputCls },
+        el('option', { value: 'user', textContent: 'Resident / Reporter' }),
+        el('option', { value: 'staff', textContent: 'Staff / Admin' })
+      );
+      const codeInput = el('input', { type: 'password', placeholder: 'Enter staff access code (STAFF123)', className: inputCls });
+      const codeWrap = el('label', { className: 'block space-y-1.5 hidden' },
+        el('span', { className: 'block text-sm font-semibold', textContent: 'Staff Code' }),
+        codeInput
+      );
+
+      roleSelect.addEventListener('change', () => {
+        codeWrap.classList.toggle('hidden', roleSelect.value !== 'staff');
+      });
+
+      const form = el('form', {
+        className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-6 space-y-4 max-w-md mx-auto mt-6',
+        onsubmit: e => {
+          e.preventDefault();
+          const email = emailInput.value.trim().toLowerCase();
+          const password = passInput.value;
+          const users = getUsers();
+
+          if (isRegister) {
+            if (users.some(u => u.email.toLowerCase() === email)) {
+              return notify('An account with this email already exists.', 'error');
+            }
+            const role = roleSelect.value;
+            if (role === 'staff' && codeInput.value.trim() !== STAFF_CODE) {
+              return notify('Invalid staff access code.', 'error');
+            }
+            const newUser = {
+              id: users.reduce((max, u) => Math.max(max, u.id), 0) + 1,
+              name: nameInput.value.trim(),
+              email,
+              password,
+              role
+            };
+            users.push(newUser);
+            saveUsers(users);
+            me = newUser;
+            setSessionUser(newUser);
+            notify(`Welcome, ${newUser.name}!`);
+            renderDashboard();
+          } else {
+            const found = users.find(u => u.email.toLowerCase() === email && u.password === password);
+            if (!found) {
+              return notify('Invalid email or password.', 'error');
+            }
+            me = found;
+            setSessionUser(found);
+            notify(`Welcome back, ${found.name}!`);
+            renderDashboard();
+          }
+        }
+      },
+        el('div', { className: 'text-center mb-2' },
+          el('div', { className: 'w-11 h-11 mx-auto rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-base shadow-sm mb-3', textContent: 'FT' }),
+          el('h1', { className: 'text-xl font-extrabold text-slate-900 dark:text-white', textContent: isRegister ? 'Create Account' : 'Sign In to FixTrack' }),
+          el('p', { className: 'text-xs text-slate-500 dark:text-slate-400 mt-1', textContent: isRegister ? 'Register as a Resident or Staff member' : 'Enter your credentials to continue' })
+        ),
+        isRegister ? el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Name' }), nameInput) : null,
+        el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Email' }), emailInput),
+        el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Password' }), passInput),
+        isRegister ? el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Role' }), roleSelect) : null,
+        isRegister ? codeWrap : null,
+        el('button', {
+          type: 'submit',
+          className: 'w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-sm transition',
+          textContent: isRegister ? 'Register' : 'Sign In'
+        }),
+        el('div', { className: 'text-center pt-1' },
+          el('button', {
+            type: 'button',
+            className: 'text-sm font-semibold text-indigo-600 dark:text-indigo-400 hover:underline',
+            textContent: isRegister ? 'Already have an account? Sign in' : 'Need an account? Register',
+            onclick: () => renderAuth(!isRegister)
+          })
+        )
+      );
+
+      show('auth', form);
+    }
+
+    // =========================================================================
+    // REUSABLE REPORT CARD (Cards View & Duplicate Detection)
+    // =========================================================================
+    function reportCard(r, ctaLabel = 'Open →') {
+      const breach = isSlaBreach(r);
+      return el('div', {
+        className: `bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm space-y-2.5 cursor-pointer hover:border-indigo-400 transition ${breach ? 'sla-breach-row' : ''}`,
+        onclick: () => renderDetail(r.id)
+      },
+        el('div', { className: 'flex flex-wrap items-center justify-between gap-2' },
+          el('div', { className: 'flex flex-wrap items-center gap-1.5' },
+            el('span', { className: 'font-mono text-xs font-bold text-slate-500 dark:text-slate-400', textContent: r.ticketId || `FX-${r.id}` }),
+            statusBadge(r.status),
+            priorityBadge(r),
+            isOverdue(r) ? overduePill() : null
+          ),
+          el('span', { className: 'text-xs font-semibold text-indigo-600 dark:text-indigo-400', textContent: ctaLabel })
+        ),
+        el('div', { className: 'font-bold text-slate-900 dark:text-white', textContent: r.title }),
+        el('div', { className: 'text-xs text-slate-500 dark:text-slate-400', textContent: `${r.category || 'Facilities'} · ${r.location} · ${reporterLabel(r)}` })
+      );
+    }
+
+    // =========================================================================
+    // QUICK-OPEN TICKET MODAL
+    // =========================================================================
+    function openTicketModal(id, onAfterSave) {
+      const all = getReports();
+      const r = all.find(x => x.id === id);
+      if (!r) return;
+      if (!Array.isArray(r.messages)) r.messages = [];
+
+      const backdrop = el('div', {
+        className: 'fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4',
+        onclick: e => { if (e.target === backdrop) $('#modal-root').replaceChildren(); }
+      });
+
+      const statusSelect = el('select', {
+        className: 'w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-medium'
+      },
+        el('option', { value: 'open', selected: r.status === 'open', textContent: 'Open' }),
+        el('option', { value: 'in_progress', selected: r.status === 'in_progress', textContent: 'In Progress' }),
+        el('option', { value: 'resolved', selected: r.status === 'resolved', textContent: 'Resolved' }),
+        el('option', { value: 'closed', selected: r.status === 'closed', textContent: 'Closed' })
+      );
+
+      const chatBox = el('div', { className: 'max-h-60 overflow-y-auto bg-slate-50 dark:bg-slate-950 rounded-xl p-3 border border-slate-200 dark:border-slate-800 space-y-2.5' });
+      const drawChat = () => {
+        const fresh = getReports().find(x => x.id === id);
+        const msgs = (fresh && fresh.messages) || [];
+        if (!msgs.length) {
+          chatBox.replaceChildren(el('p', { className: 'text-xs text-slate-400 text-center py-4', textContent: 'No messages yet.' }));
+          return;
+        }
+        chatBox.replaceChildren(...msgs.map(m => {
+          const isStaff = m.role === 'staff';
+          return el('div', {
+            className: `p-2.5 rounded-xl text-sm ${
+              isStaff
+                ? 'bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 mr-8'
+                : 'bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 ml-8'
+            }`
+          },
+            el('div', { className: 'flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-0.5' },
+              el('span', { textContent: isStaff ? `${m.senderName} (Staff)` : m.senderName }),
+              el('span', { textContent: formatTime(m.at) })
+            ),
+            el('div', { className: 'text-slate-800 dark:text-slate-100', textContent: m.text })
+          );
+        }));
+        chatBox.scrollTop = chatBox.scrollHeight;
+      };
+      drawChat();
+
+      const msgInput = el('input', {
+        type: 'text',
+        placeholder: 'Type a quick reply...',
+        className: 'flex-1 px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm'
+      });
+
+      const sendForm = el('form', {
+        className: 'flex gap-2 mt-3',
+        onsubmit: e => {
+          e.preventDefault();
+          const text = msgInput.value.trim();
+          if (!text) return;
+          mutateReport(id, t => {
+            if (!Array.isArray(t.messages)) t.messages = [];
+            t.messages.push({ id: Date.now(), senderId: me.id, senderName: me.name, role: me.role, text, at: Date.now() });
+          }, 'Message sent.');
+          msgInput.value = '';
+          drawChat();
+          if (onAfterSave) onAfterSave();
+        }
+      },
+        msgInput,
+        el('button', { type: 'submit', className: 'px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold', textContent: 'Send' })
+      );
+
+      const modal = el('div', { className: 'animate-fade-in bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl w-full max-w-2xl overflow-hidden' },
+        el('div', { className: 'px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between' },
+          el('h3', { className: 'font-bold text-base truncate pr-3', textContent: `${r.ticketId || `FX-${r.id}`} — ${r.title}` }),
+          el('button', { type: 'button', className: 'text-slate-300 hover:text-white text-xl leading-none font-bold', textContent: '×', onclick: () => $('#modal-root').replaceChildren() })
+        ),
+        el('div', { className: 'p-5 space-y-4' },
+          me.role === 'staff'
+            ? el('div', { className: 'flex flex-wrap items-end gap-3' },
+                el('div', { className: 'flex-1 min-w-[180px] space-y-1' },
+                  el('label', { className: 'block text-xs font-bold uppercase text-slate-500 dark:text-slate-400', textContent: 'Update Status' }),
+                  statusSelect
+                ),
+                el('button', {
+                  type: 'button',
+                  className: 'px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold',
+                  textContent: 'Save Status Changes',
+                  onclick: () => {
+                    const nextStatus = statusSelect.value;
+                    mutateReport(id, t => {
+                      t.status = nextStatus;
+                      t.events.push({ at: Date.now(), note: `Status updated to ${nextStatus}`, who: me.name });
+                    }, 'Status updated.');
+                    $('#modal-root').replaceChildren();
+                    if (onAfterSave) onAfterSave();
+                  }
+                })
+              )
+            : null,
+          chatBox,
+          sendForm
+        ),
+        el('div', { className: 'px-5 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between' },
+          el('button', {
+            type: 'button',
+            className: 'text-sm font-semibold text-indigo-600 dark:text-indigo-400 hover:underline',
+            textContent: 'Open Full Detail & Timeline →',
+            onclick: () => { $('#modal-root').replaceChildren(); renderDetail(id); }
+          }),
+          el('button', {
+            type: 'button',
+            className: 'px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-semibold',
+            textContent: 'Close',
+            onclick: () => $('#modal-root').replaceChildren()
+          })
+        )
+      );
+
+      backdrop.append(modal);
+      $('#modal-root').replaceChildren(backdrop);
+    }
+
+    // =========================================================================
+    // DASHBOARD VIEW
+    // =========================================================================
+    function renderDashboard() {
+      let currentStatus = 'all';
+      let currentSlaFilter = 'all';
+      let sortField = 'id';
+      let sortAsc = false;
+      let viewMode = 'table';
+      let page = 1;
+      let pageSize = 10;
+
+      const welcomeRow = el('div', { className: 'flex flex-wrap items-center justify-between gap-2' },
+        el('h1', { className: 'text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white', textContent: `Welcome, ${me.name}` }),
+        el('span', { className: 'text-xs font-semibold text-slate-500 dark:text-slate-400', textContent: me.role === 'staff' ? 'Staff Portal' : 'Resident Portal' })
+      );
+
+      const bannerSlot = el('div', {});
+      const statsSlot = el('div', {});
+
+      const searchInput = el('input', {
+        type: 'search',
+        placeholder: 'Search ticket ID, title, category, or reporter...',
+        className: 'w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 transition shadow-sm'
+      });
+
+      const priorityFilter = el('select', {
+        className: 'px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-sm font-medium shadow-sm',
+        onchange: e => { currentSlaFilter = e.target.value; page = 1; drawList(); }
+      },
+        el('option', { value: 'all', textContent: 'All Priorities / SLA' }),
+        el('option', { value: 'sla', textContent: 'SLA Breached Only' }),
+        el('option', { value: 'high', textContent: 'High / Safety Only' })
+      );
+
+      const pageSizeSelect = el('select', {
+        className: 'px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-sm font-medium shadow-sm',
+        onchange: e => { pageSize = Number(e.target.value); page = 1; drawList(); }
+      },
+        el('option', { value: '5', textContent: '5 / page' }),
+        el('option', { value: '10', selected: true, textContent: '10 / page' }),
+        el('option', { value: '25', textContent: '25 / page' })
+      );
+
+      const viewToggle = el('button', {
+        type: 'button',
+        className: 'px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-sm font-semibold shadow-sm shrink-0',
+        onclick: () => {
+          viewMode = viewMode === 'table' ? 'cards' : 'table';
+          viewToggle.textContent = viewMode === 'table' ? '🃏 Cards' : '📋 Table';
+          drawList();
+        }
+      }, '🃏 Cards');
+
+      const controlsRow = el('div', { className: 'flex flex-col sm:flex-row gap-2.5' },
+        el('div', { className: 'relative flex-1' },
+          el('span', { className: 'absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none', textContent: '🔍' }),
+          searchInput
+        ),
+        priorityFilter,
+        pageSizeSelect,
+        viewToggle
+      );
+
+      const statuses = [['all', 'All'], ['open', 'Open'], ['in_progress', 'In Progress'], ['resolved', 'Resolved'], ['closed', 'Closed']];
+      const pillBar = el('div', { className: 'flex items-center gap-2 overflow-x-auto no-scrollbar pb-1' });
+      const listBox = el('div', { className: 'space-y-3' });
+      const pagerBox = el('div', { className: 'flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 pt-1' });
+
+      const setSort = field => {
+        if (sortField === field) sortAsc = !sortAsc;
+        else { sortField = field; sortAsc = true; }
+        drawList();
+      };
+
+      function drawMeta() {
+        const all = getReports();
+        const slaBreaches = all.filter(isSlaBreach);
+
+        bannerSlot.replaceChildren(
+          slaBreaches.length > 0
+            ? el('div', { className: 'flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-2xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-sm font-medium' },
+                el('div', { className: 'flex items-center gap-2' },
+                  el('span', { className: 'px-2 py-0.5 rounded-full bg-red-600 text-white text-xs font-bold uppercase', textContent: 'SLA Alerts Active' }),
+                  el('span', { textContent: `${slaBreaches.length} high-priority / safety ticket(s) breached SLA.` })
+                ),
+                el('button', {
+                  type: 'button',
+                  className: 'text-xs font-bold underline hover:opacity-80',
+                  textContent: currentSlaFilter === 'sla' ? 'Show All' : 'Filter SLA Breaches',
+                  onclick: () => {
+                    currentSlaFilter = currentSlaFilter === 'sla' ? 'all' : 'sla';
+                    priorityFilter.value = currentSlaFilter;
+                    page = 1;
+                    drawList();
+                  }
+                })
+              )
+            : null
+        );
+
+        const kpi = (value, label, valueCls = 'text-slate-900 dark:text-white') =>
+          el('div', { className: 'rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-sm text-center' },
+            el('div', { className: `text-2xl font-extrabold ${valueCls}`, textContent: value }),
+            el('div', { className: 'text-xs font-medium text-slate-500 dark:text-slate-400 mt-0.5', textContent: label })
+          );
+
+        statsSlot.replaceChildren(
+          el('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-3' },
+            kpi(all.length, 'Total Tickets'),
+            kpi(all.filter(r => r.status === 'open').length, 'Open', 'text-indigo-600 dark:text-indigo-400'),
+            kpi(slaBreaches.length, 'SLA Breached', slaBreaches.length ? 'text-red-600' : 'text-slate-400'),
+            kpi(all.filter(r => r.status === 'resolved' || r.status === 'closed').length, 'Resolved / Closed', 'text-emerald-600 dark:text-emerald-400')
+          )
+        );
+      }
+
+      function drawPills() {
+        pillBar.replaceChildren(...statuses.map(([val, label]) =>
+          el('button', {
+            type: 'button',
+            textContent: label,
+            className: `px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap border transition ${
+              currentStatus === val
+                ? 'bg-slate-900 dark:bg-indigo-600 text-white border-transparent shadow-sm'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`,
+            onclick: () => { currentStatus = val; page = 1; drawPills(); drawList(); }
+          })
+        ));
+      }
+
+      function drawList() {
+        drawMeta();
+        renderNav('list');
+        const all = getReports();
+        const q = searchInput.value.trim().toLowerCase();
+        let found = all.filter(r => {
+          const matchesStatus = currentStatus === 'all' || r.status === currentStatus;
+          const matchesSla = currentSlaFilter === 'all'
+            || (currentSlaFilter === 'sla' && isSlaBreach(r))
+            || (currentSlaFilter === 'high' && (r.priority === 'High' || r.safety));
+          const hay = `${r.ticketId || ''} ${r.title} ${r.location} ${r.category || ''} ${reporterLabel(r)}`.toLowerCase();
+          return matchesStatus && matchesSla && hay.includes(q);
+        });
+
+        found.sort((a, b) => {
+          let cmp = 0;
+          if (sortField === 'ticketId') cmp = (a.ticketId || '').localeCompare(b.ticketId || '');
+          else if (sortField === 'category') cmp = (a.category || '').localeCompare(b.category || '');
+          else if (sortField === 'priority') cmp = (b.safety ? 4 : b.priority === 'High' ? 3 : 1) - (a.safety ? 4 : a.priority === 'High' ? 3 : 1);
+          else if (sortField === 'status') cmp = a.status.localeCompare(b.status);
+          else cmp = b.id - a.id;
+          return sortAsc ? cmp : -cmp;
+        });
+
+        const totalPages = Math.max(1, Math.ceil(found.length / pageSize));
+        if (page > totalPages) page = totalPages;
+        const start = (page - 1) * pageSize;
+        const slice = found.slice(start, start + pageSize);
+
+        if (!found.length) {
+          listBox.replaceChildren(el('div', { className: 'bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-sm text-slate-500', textContent: 'No tickets yet. Click "+ New Report" to submit one.' }));
+          pagerBox.replaceChildren();
+          return;
+        }
+
+        if (viewMode === 'cards') {
+          listBox.replaceChildren(el('div', { className: 'space-y-3' }, ...slice.map(r => reportCard(r))));
+        } else {
+          const th = (label, field) => el('th', {
+            className: 'px-3 py-2.5 text-left text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 cursor-pointer select-none hover:text-indigo-600',
+            onclick: () => setSort(field),
+            textContent: `${label}${sortField === field ? (sortAsc ? ' ↑' : ' ↓') : ''}`
+          });
+
+          const tbody = el('tbody', { className: 'divide-y divide-slate-100 dark:divide-slate-800 text-sm' },
+            ...slice.map(r => {
+              const breach = isSlaBreach(r);
+              return el('tr', {
+                className: `hover:bg-slate-50 dark:hover:bg-slate-800/60 transition ${breach ? 'sla-breach-row' : ''}`
+              },
+                el('td', { className: 'px-3 py-3 font-mono text-xs font-bold whitespace-nowrap cursor-pointer', onclick: () => renderDetail(r.id) },
+                  breach ? el('span', { className: 'text-red-600 mr-1', title: 'SLA Breached', textContent: '⚠' }) : null,
+                  r.ticketId || `FX-${r.id}`
+                ),
+                el('td', { className: 'px-3 py-3 cursor-pointer', onclick: () => renderDetail(r.id) },
+                  el('div', { className: 'font-semibold text-slate-900 dark:text-white', textContent: r.title }),
+                  el('div', { className: 'text-xs text-slate-500 dark:text-slate-400', textContent: `${reporterLabel(r)} · ${r.location}` })
+                ),
+                el('td', { className: 'px-3 py-3 text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap', textContent: r.category || 'Facilities' }),
+                el('td', { className: 'px-3 py-3 whitespace-nowrap' }, priorityBadge(r)),
+                el('td', { className: 'px-3 py-3 whitespace-nowrap' }, statusBadge(r.status)),
+                el('td', { className: 'px-3 py-3 text-right whitespace-nowrap' },
+                  el('button', {
+                    type: 'button',
+                    className: 'inline-flex items-center px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold',
+                    textContent: `💬 ${(r.messages || []).length} · Open`,
+                    onclick: e => { e.stopPropagation(); openTicketModal(r.id, drawList); }
+                  })
+                )
+              );
+            })
+          );
+
+          listBox.replaceChildren(
+            el('div', { className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto' },
+              el('table', { className: 'min-w-full' },
+                el('thead', { className: 'bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800' },
+                  el('tr', {},
+                    th('Ticket', 'ticketId'),
+                    th('Issue & Reporter', 'id'),
+                    th('Category', 'category'),
+                    th('Priority', 'priority'),
+                    th('Status', 'status'),
+                    el('th', { className: 'px-3 py-2.5 text-right text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400', textContent: 'Action' })
+                  )
+                ),
+                tbody
+              )
+            )
+          );
+        }
+
+        pagerBox.replaceChildren(
+          el('span', { textContent: `Showing ${start + 1}–${Math.min(found.length, start + pageSize)} of ${found.length} tickets` }),
+          el('div', { className: 'flex items-center gap-2' },
+            el('button', {
+              type: 'button',
+              disabled: page <= 1,
+              className: 'px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold disabled:opacity-40',
+              textContent: '← Prev',
+              onclick: () => { page--; drawList(); }
+            }),
+            el('span', { className: 'font-semibold', textContent: `${page} / ${totalPages}` }),
+            el('button', {
+              type: 'button',
+              disabled: page >= totalPages,
+              className: 'px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold disabled:opacity-40',
+              textContent: 'Next →',
+              onclick: () => { page++; drawList(); }
+            })
+          )
+        );
+      }
+
+      searchInput.addEventListener('input', () => { page = 1; drawList(); });
+      drawPills();
+      drawList();
+
+      show('list', welcomeRow, bannerSlot, statsSlot, controlsRow, pillBar, listBox, pagerBox);
+    }
+
+    // =========================================================================
+    // NEW MAINTENANCE REPORT VIEW
+    // =========================================================================
+    function renderCreate() {
+      const openReports = getReports().filter(r => r.status !== 'closed');
+      const dupBox = el('div', {});
+
+      const inputCls = 'w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 transition';
+      const titleInput = el('input', { name: 'title', required: true, minLength: 5, maxLength: 80, placeholder: 'e.g. Flickering light in stairwell', className: inputCls });
+      const locInput = el('input', { name: 'location', required: true, minLength: 2, maxLength: 80, placeholder: 'e.g. Block B, 2nd Floor', className: inputCls });
+      const categorySelect = el('select', { name: 'category', className: inputCls },
+        ...CATEGORIES.map(c => el('option', { value: c, textContent: c }))
+      );
+      const detailsInput = el('textarea', { name: 'details', required: true, minLength: 10, maxLength: 1000, placeholder: 'Describe the issue clearly so staff can fix it fast...', className: `${inputCls} min-h-[110px] resize-y` });
+      const prioritySelect = el('select', { name: 'priority', className: inputCls },
+        el('option', { value: 'Low', textContent: 'Low — minor inconvenience' }),
+        el('option', { value: 'Medium', selected: true, textContent: 'Medium — standard repair' }),
+        el('option', { value: 'High', textContent: 'High — urgent attention' })
+      );
+      const anonCheck = el('input', { type: 'checkbox', name: 'anonymous', className: 'w-5 h-5 accent-indigo-600 shrink-0 rounded' });
+      const safetyCheck = el('input', { type: 'checkbox', name: 'safety', className: 'w-5 h-5 accent-rose-600 shrink-0 rounded' });
+
+      const f = el('form', {
+        className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 space-y-4',
+        onsubmit: e => {
+          e.preventDefault();
+          const all = getReports();
+          const safety = safetyCheck.checked;
+          const isAnonymous = anonCheck.checked;
+          const priority = safety ? 'High' : prioritySelect.value;
+          const nextId = all.reduce((max, r) => Math.max(max, r.id), 100) + 1;
+          const ticketId = `FX-${1000 + nextId}`;
+          const now = Date.now();
+          const newReport = {
+            id: nextId,
+            ticketId,
+            title: titleInput.value.trim(),
+            location: locInput.value.trim(),
+            category: categorySelect.value,
+            isAnonymous,
+            details: detailsInput.value.trim(),
+            status: 'open',
+            priority,
+            safety,
+            ownerId: me.id,
+            ownerName: me.name,
+            supporters: [me.id],
+            createdAt: now,
+            due: now + (safety ? 24 * HOUR : 3 * DAY),
+            events: [
+              { at: now, note: safety ? 'Report created (flagged as Safety Risk)' : 'Report created', who: isAnonymous ? 'Anonymous' : me.name }
+            ],
+            messages: []
+          };
+          all.unshift(newReport);
+          saveReports(all);
+          notify(`Ticket ${ticketId} submitted!`);
+          renderDetail(newReport.id);
+        }
+      },
+        el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Issue Title' }), titleInput),
+        el('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-4' },
+          el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Location' }), locInput),
+          el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Category' }), categorySelect)
+        ),
+        dupBox,
+        el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Priority Level' }), prioritySelect),
+        el('label', { className: 'block space-y-1.5' }, el('span', { className: 'block text-sm font-semibold', textContent: 'Details' }), detailsInput),
+        el('label', { className: 'flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 cursor-pointer' },
+          anonCheck,
+          el('div', {},
+            el('div', { className: 'text-sm font-semibold', textContent: 'Submit Anonymously' }),
+            el('div', { className: 'text-xs text-slate-500 dark:text-slate-400 mt-0.5', textContent: 'Displays as "Anonymous" to staff and other users while still letting you track & confirm it.' })
+          )
+        ),
+        el('label', { className: 'flex items-start gap-3 p-3.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/40 cursor-pointer' },
+          safetyCheck,
+          el('div', {},
+            el('div', { className: 'text-sm font-semibold text-rose-900 dark:text-rose-200', textContent: 'Safety Risk (urgent priority)' }),
+            el('div', { className: 'text-xs text-rose-700 dark:text-rose-300 mt-0.5', textContent: 'Automatically sets priority to High, triggers SLA monitoring, and sets a 24-hour due date.' })
+          )
+        ),
+        el('button', {
+          type: 'submit',
+          className: 'w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-sm transition',
+          textContent: 'Submit Ticket'
+        })
+      );
+
+      // Live Duplicate Detection
+      const checkDuplicates = () => {
+        const text = `${titleInput.value} ${locInput.value}`.toLowerCase();
+        const words = [...new Set(text.split(/\W+/).filter(w => w.length > 2))];
+        if (!words.length) return dupBox.replaceChildren();
+        const hits = openReports
+          .map(r => ({ score: words.filter(w => `${r.title} ${r.location}`.toLowerCase().includes(w)).length, r }))
+          .filter(x => x.score >= 2)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 3);
+        if (!hits.length) return dupBox.replaceChildren();
+        dupBox.replaceChildren(
+          el('div', { className: 'p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2.5' },
+            el('div', { className: 'text-xs font-bold uppercase tracking-wide text-amber-800 dark:text-amber-300', textContent: 'Possible Duplicates Found — Open & Join Instead' }),
+            ...hits.map(h => reportCard(h.r, 'Open & Join →'))
+          )
+        );
+      };
+      titleInput.addEventListener('input', checkDuplicates);
+      locInput.addEventListener('input', checkDuplicates);
+
+      show('create',
+        el('div', { className: 'flex items-center justify-between' },
+          el('h1', { className: 'text-xl font-extrabold', textContent: 'New Maintenance Report' }),
+          el('button', { type: 'button', className: 'text-sm font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200', textContent: 'Cancel', onclick: renderDashboard })
+        ),
+        f
+      );
+    }
+
+    // =========================================================================
+    // FAQ ACCORDION VIEW
+    // =========================================================================
+    function renderFaq() {
+      const items = [
+        ['How do SLA breaches work?', 'High-priority or Safety-flagged tickets that remain Open or In Progress past 24 hours or past their due date are highlighted in red and counted in SLA Alerts Active.'],
+        ['Can I report an issue anonymously?', 'Yes. Toggle Submit Anonymously when creating a ticket. Other users and staff see Anonymous, while you keep ownership to confirm resolution.'],
+        ['How do staff update tickets and reply?', 'Click Open on any row in the dashboard table to open the modal with status controls and live chat, or click the ticket title for the full timeline.'],
+        ['What happens after a ticket is marked Resolved?', 'The reporter can confirm it is fixed (closing the ticket) or reopen it if the issue still persists.']
+      ];
+      show('faq',
+        el('div', { className: 'flex items-center justify-between' },
+          el('h1', { className: 'text-xl font-extrabold', textContent: 'Frequently Asked Questions' }),
+          el('button', { type: 'button', className: 'text-sm font-semibold text-indigo-600 dark:text-indigo-400 hover:underline', textContent: '← Back to Dashboard', onclick: renderDashboard })
+        ),
+        el('div', { className: 'space-y-3' },
+          ...items.map(([q, a]) => el('details', { className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm' },
+            el('summary', { className: 'font-bold text-sm cursor-pointer', textContent: q }),
+            el('p', { className: 'text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed', textContent: a })
+          ))
+        )
+      );
+    }
+
+    // =========================================================================
+    // DETAIL VIEW (Metadata, Actions, Live Chat & Activity Timeline)
+    // =========================================================================
+    function renderDetail(id) {
+      const r = getReports().find(x => x.id === id);
+      if (!r) {
+        notify('Report not found.', 'error');
+        return renderDashboard();
+      }
+      if (!Array.isArray(r.messages)) r.messages = [];
+
+      const overdue = isOverdue(r);
+      const isMine = r.ownerId === me.id;
+      const hasJoined = r.supporters.includes(me.id);
+
+      const actBtn = (label, cls, fn) => el('button', {
+        type: 'button',
+        textContent: label,
+        className: `px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm transition ${cls}`,
+        onclick: fn
+      });
+
+      const actions = [];
+      if (me.role === 'staff' && r.status === 'open') {
+        actions.push(actBtn('Start Work', 'bg-indigo-600 hover:bg-indigo-700 text-white', () => {
+          mutateReport(id, t => { t.status = 'in_progress'; t.events.push({ at: Date.now(), note: 'Work started', who: me.name }); }, 'Marked as In Progress.');
+          renderDetail(id);
+        }));
+      }
+      if (me.role === 'staff' && r.status === 'in_progress') {
+        actions.push(actBtn('Mark as Fixed', 'bg-emerald-600 hover:bg-emerald-700 text-white', () => {
+          mutateReport(id, t => { t.status = 'resolved'; t.events.push({ at: Date.now(), note: 'Marked as fixed — awaiting confirmation', who: me.name }); }, 'Report marked as fixed.');
+          renderDetail(id);
+        }));
+      }
+      if (isMine && r.status === 'resolved') {
+        actions.push(
+          actBtn("Confirm It's Fixed", 'bg-emerald-600 hover:bg-emerald-700 text-white', () => {
+            mutateReport(id, t => { t.status = 'closed'; t.events.push({ at: Date.now(), note: 'Confirmed fixed & closed', who: me.name }); }, 'Great! Report closed.');
+            renderDetail(id);
+          }),
+          actBtn('Still Broken — Reopen', 'bg-rose-600 hover:bg-rose-700 text-white', () => {
+            mutateReport(id, t => { t.status = 'open'; t.events.push({ at: Date.now(), note: 'Reopened — issue still persists', who: me.name }); }, 'Report reopened.');
+            renderDetail(id);
+          })
+        );
+      }
+      if (!isMine && !hasJoined && r.status !== 'closed') {
+        actions.push(actBtn('👋 Affects Me Too', 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-200 dark:border-indigo-800', () => {
+          mutateReport(id, t => {
+            if (!t.supporters.includes(me.id)) {
+              t.supporters.push(me.id);
+              t.events.push({ at: Date.now(), note: 'Confirmed affected too', who: me.name });
+            }
+          }, 'Added! You are now following this report.');
+          renderDetail(id);
+        }));
+      }
+
+      const backBtn = el('button', {
+        type: 'button',
+        className: 'inline-flex items-center gap-1 text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
+        textContent: '← Back to Dashboard',
+        onclick: renderDashboard
+      });
+
+      const summaryCard = el('div', { className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 space-y-4' },
+        el('div', { className: 'flex flex-wrap items-center gap-1.5' }, statusBadge(r.status), priorityBadge(r), overdue ? overduePill() : null),
+        el('h1', { className: 'text-xl sm:text-2xl font-extrabold leading-snug', textContent: r.title }),
+        el('div', { className: 'grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 rounded-xl p-3 border border-slate-100 dark:border-slate-800' },
+          el('div', {}, el('span', { className: 'font-semibold', textContent: 'Ticket: ' }), r.ticketId || `FX-${r.id}`),
+          el('div', {}, el('span', { className: 'font-semibold', textContent: 'Category: ' }), r.category || 'Facilities'),
+          el('div', {}, el('span', { className: 'font-semibold', textContent: 'Reporter: ' }), reporterLabel(r)),
+          el('div', {}, el('span', { className: 'font-semibold', textContent: 'Location: ' }), r.location),
+          el('div', {}, el('span', { className: 'font-semibold', textContent: 'Affected: ' }), `${r.supporters.length} ${r.supporters.length === 1 ? 'person' : 'people'}`),
+          el('div', {}, el('span', { className: 'font-semibold', textContent: 'Due: ' }), new Date(r.due).toLocaleDateString())
+        ),
+        el('p', { className: 'text-sm leading-relaxed whitespace-pre-line', textContent: r.details }),
+        actions.length ? el('div', { className: 'pt-2 flex flex-wrap gap-2' }, ...actions) : null
+      );
+
+      const chatScroll = el('div', { className: 'space-y-3 max-h-80 overflow-y-auto pr-1 py-1' });
+      if (!r.messages.length) {
+        chatScroll.append(el('p', { className: 'text-sm text-slate-400 text-center py-6', textContent: 'No messages yet. Start the conversation below!' }));
+      } else {
+        r.messages.forEach(m => {
+          const mine = m.senderId === me.id;
+          chatScroll.append(
+            el('div', { className: `flex flex-col ${mine ? 'items-end' : 'items-start'}` },
+              el('div', { className: 'flex items-center gap-1.5 mb-1 px-1' },
+                el('span', { className: 'text-[11px] font-semibold text-slate-500 dark:text-slate-400', textContent: mine ? 'You' : m.senderName }),
+                m.role === 'staff' ? el('span', { className: 'px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-200 uppercase', textContent: 'Staff' }) : null,
+                el('span', { className: 'text-[10px] text-slate-400', textContent: formatTime(m.at) })
+              ),
+              el('div', {
+                className: `max-w-[85%] px-3.5 py-2.5 rounded-2xl text-sm leading-relaxed shadow-sm ${
+                  mine ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-slate-100 dark:bg-slate-800 rounded-bl-sm border border-slate-200 dark:border-slate-700'
+                }`,
+                textContent: m.text
+              })
+            )
+          );
+        });
+      }
+
+      const msgInput = el('input', {
+        type: 'text',
+        placeholder: 'Write a message or update...',
+        className: 'flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 transition'
+      });
+
+      const chatForm = el('form', {
+        className: 'flex items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 mt-3',
+        onsubmit: e => {
+          e.preventDefault();
+          const text = msgInput.value.trim();
+          if (!text) return;
+          mutateReport(id, t => {
+            if (!Array.isArray(t.messages)) t.messages = [];
+            t.messages.push({ id: Date.now(), senderId: me.id, senderName: me.name, role: me.role, text, at: Date.now() });
+          }, 'Message sent.');
+          renderDetail(id);
+        }
+      },
+        msgInput,
+        el('button', { type: 'submit', className: 'px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-sm transition shrink-0', textContent: 'Send' })
+      );
+
+      const chatCard = el('div', { className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-5' },
+        el('div', { className: 'flex items-center justify-between mb-3' },
+          el('h2', { className: 'text-base font-bold', textContent: '💬 Discussion & Updates' }),
+          el('span', { className: 'text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 rounded-full', textContent: `${r.messages.length} msg` })
+        ),
+        chatScroll,
+        chatForm
+      );
+
+      const timelineCard = el('div', { className: 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-5' },
+        el('h2', { className: 'text-base font-bold mb-4', textContent: 'Activity Timeline' }),
+        el('ol', { className: 'relative border-l-2 border-slate-200 dark:border-slate-800 ml-2 space-y-4' },
+          ...r.events.map(ev =>
+            el('li', { className: 'pl-5 relative' },
+              el('span', { className: 'absolute -left-[7px] top-1.5 w-3 h-3 rounded-full bg-indigo-600 ring-4 ring-white dark:ring-slate-900' }),
+              el('div', { className: 'text-sm font-semibold', textContent: ev.note }),
+              el('div', { className: 'text-xs text-slate-500 dark:text-slate-400 mt-0.5', textContent: `${ev.who} · ${formatTime(ev.at)}` })
+            )
+          )
+        )
+      );
+
+      show('list', backBtn, summaryCard, chatCard, timelineCard);
+      setTimeout(() => { chatScroll.scrollTop = chatScroll.scrollHeight; }, 0);
+    }
+
+    // =========================================================================
+    // BOOTSTRAP
+    // =========================================================================
+    if (me) renderDashboard();
+    else renderAuth(false);
+  </script>
+</body>
+</html>
